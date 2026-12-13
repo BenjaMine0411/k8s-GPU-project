@@ -20,6 +20,12 @@ WARMUP=${WARMUP:-20}
 START_DELAY=${START_DELAY:-30}
 HOG_MEM_MIB=${HOG_MEM_MIB:-0}
 OUT=${OUT:-$ROOT/results/bench.csv}
+EBPF=${EBPF:-0}
+EBPF_SCOPE=${EBPF_SCOPE:-all}
+[[ $EBPF == 0 || $EBPF == 1 ]] || die 'EBPF must be 0 or 1.'
+if [[ $EBPF == 1 ]]; then
+  [[ $EBPF_SCOPE == sync || $EBPF_SCOPE == all ]] || die 'EBPF_SCOPE must be sync or all.'
+fi
 
 node=$(k get nodes -o name)
 [[ $(echo "$node" | wc -l) == 1 ]] || die 'Single node required.'
@@ -75,20 +81,46 @@ EOF
 done
 echo "Started $n Pod(s): $label, measuring from $(date -d "@$start_at" +%T) for ${DURATION}s"
 
+trace_dir=''
+trace_active=0
+sampler=''
+cleanup() {
+  local code=$?
+  trap - EXIT
+  if [[ -n $sampler ]]; then kill "$sampler" 2>/dev/null || true; fi
+  if (( trace_active )); then
+    bash "$ROOT/scripts/12-ebpf-trace.sh" --stop "$trace_dir" || echo 'ERROR: eBPF trace cleanup failed.' >&2
+  fi
+  if [[ $EBPF == 1 && $code != 0 ]]; then
+    for ((j=1;j<=n;j++)); do k delete "pod/gpu-bench-$j" -n gpu-lab --wait=true >/dev/null 2>&1 || true; done
+  fi
+  exit "$code"
+}
+trap cleanup EXIT
+if [[ $EBPF == 1 ]]; then
+  trace_dir="$run/ebpf"
+  bash "$ROOT/scripts/12-ebpf-trace.sh" --start "$label" "$trace_dir" --require-pods
+  trace_active=1
+fi
+
 # Whole-GPU samples for context; they cannot be split per Pod.
 nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,power.draw --format=csv,nounits -lms 1000 > "$run/gpu-samples.csv" &
 sampler=$!
-trap 'kill $sampler 2>/dev/null || true' EXIT
 
 timeout=$((START_DELAY + DURATION + 300))
 for ((i=1;i<=n;i++)); do
   if ! k wait --for=jsonpath='{.status.phase}'=Succeeded "pod/gpu-bench-$i" -n gpu-lab --timeout="${timeout}s" >/dev/null; then
     for ((j=1;j<=n;j++)); do k logs "gpu-bench-$j" -n gpu-lab > "$run/pod-$j.log" 2>&1 || true; done
     k describe pods -n gpu-lab -l app=gpu-bench > "$run/describe.txt" 2>&1 || true
-    die "gpu-bench-$i failed or timed out; Pods kept for diagnosis. Logs in $run"
+    if [[ $EBPF == 1 ]]; then
+      die "gpu-bench-$i failed or timed out; eBPF cleanup removes Pods after preserving logs in $run."
+    else
+      die "gpu-bench-$i failed or timed out; Pods kept for diagnosis. Logs in $run"
+    fi
   fi
 done
 kill "$sampler" 2>/dev/null || true
+sampler=''
 
 mkdir -p "$(dirname "$OUT")"
 rows=0
@@ -104,6 +136,10 @@ for ((i=1;i<=n;i++)); do
   echo "${line#RESULT_CSV,}" >> "$OUT"
   rows=$((rows + 1))
 done
+if (( trace_active )); then
+  bash "$ROOT/scripts/12-ebpf-trace.sh" --stop "$trace_dir" "$OUT"
+  trace_active=0
+fi
 k delete pods -n gpu-lab -l app=gpu-bench --wait=true >/dev/null
 grep -h 'WARNING' "$run"/pod-*.log || true
 echo "Appended $rows row(s) to $OUT; raw logs in $run"
