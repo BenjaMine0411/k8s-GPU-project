@@ -112,7 +112,7 @@ A 已驗證可行性：主機上的 `libcuda.so` 與容器內是同一個檔案�
 | A | 完成 | 根目錄 `README.md`（安裝文件）、`scripts/01`～`07`、`configs/`、`manifests/`；exclusive、time-slicing、`mps`、`mps-r2` 實測通過，見 `docx/A_exp.md` |
 | B | 完成 | `workload/`（映像 `gpu-bench:0.1` 與 `bench.py`）、`scripts/08`～`11`；含小 batch 與 MPS 對照組的全部實驗試跑一輪（90 列），見 `docx/B_exp.md` 與 `results/pilot-20261211.csv` |
 | C | 未開始 | — |
-| D | 未開始，A 已驗證 uprobe 可行 | — |
+| D | 工具與離線驗證完成；GPU 實測未量測 | eBPF 追蹤、解析與 overhead 腳本；GPU 實測待補，見 `docx/D_exp.md` |
 | E | 投影片架構已建好（`slides/`，Slidev） | 圖表與結果頁待補 |
 
 ### 5.2 試跑已得到的發現
@@ -129,7 +129,7 @@ A 已驗證可行性：主機上的 `libcuda.so` 與容器內是同一個檔案�
 |---|---|---|---|
 | 1 | ~~小 batch workload~~ | B | 已完成（12/11），見 2.2 |
 | 2 | ~~MPS 對照組~~ | A、B | 已完成（12/11），模式 `mps-r2`，見 2.2 |
-| 3 | eBPF 改量同步等待時間 | D | 加掛同步函式，依 Pod 統計等待時間，見 2.3 |
+| 3 | eBPF 改量同步等待時間（工具完成；GPU 實測未量測） | D | 追蹤、解析及 overhead 工具已交付；實測待補，見 `docx/D_exp.md` |
 | 4 | 正式數據 | C | `REPEATS=3 bash scripts/11-run-matrix.sh`，約 2.5 小時；排除 `late_start=1` 的列 |
 | 5 | 記憶體版隔離性實驗 | C | 用 `HOG_MEM_MIB` 示範 time-slicing 下的 OOM |
 | 6 | HAMi 試裝 | C | 限一天，不行就在報告說明 |

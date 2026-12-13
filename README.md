@@ -43,6 +43,8 @@
 | `scripts/06-basic-experiment.sh [1 2 4]` | 一鍵跑 time-slicing 各 Pod 數與 exclusive，含每秒 GPU 取樣 |
 | `scripts/07-mps-verify.sh <1\|2\|4>` | 跑 MPS 模式並證明 Pod 真的是 MPS client |
 | `scripts/08-build-workload.sh`～`11-run-matrix.sh` | B 的 workload 映像與量測腳本，見 [workload/README.md](workload/README.md) |
+| `scripts/12-ebpf-trace.sh`、`scripts/ebpf_process.py` | bpftrace CUDA uprobe 與 tidy CSV 後處理，見下方〈給 D〉 |
+| `scripts/13-ebpf-overhead.sh` | 比較 no-probe、sync-only、all-probe 的 benchmark overhead |
 | `cuda/smoke.cu` | 300 次小 kernel，保留 context 約 30 秒 |
 | `cuda/memlimit.cu` | 每次 256 MiB 配置到失敗，量出單一 Pod 可用的 GPU 記憶體 |
 | `configs/sharing-configmap.yaml` | 各模式的 device plugin 設定：time-slicing 與 `mps` 為 replicas 4，`mps-r2` 為 replicas 2 |
@@ -208,17 +210,49 @@ spec:
 
 已驗證可行的最小範例，在 time-slicing 2 Pods 下每個容器各得到 300 次 `cuLaunchKernel`（與 `smoke.cu` 迴圈次數相同）與 16384 bytes 的 `cuMemAlloc_v2`：
 
-```bash
-LIB=$(readlink -f /usr/lib/x86_64-linux-gnu/libcuda.so.1)
-sudo bpftrace -e "
-uprobe:$LIB:cuLaunchKernel, uprobe:$LIB:cuLaunchKernel_ptsz, uprobe:$LIB:cuLaunchKernelEx { @launch[probe, cgroup, comm] = count(); }
-uprobe:$LIB:cuMemAlloc_v2 { @alloc_bytes[cgroup, comm] = sum(arg1); }
-interval:s:70 { exit(); }"
-```
-
 此版本 bpftrace 不能把 `cgroup_path()` 當 map key，先以 cgroup id 統計再對應路徑。用 `timeout` 結束 bpftrace 會 core dump，改用 `interval` 加 `exit()`。
 
 MPS 模式下 client 程序仍在各自的 Pod cgroup 呼叫 `libcuda`，uprobe 同樣可依 cgroup 區分；實際 kernel 由 `nvidia-cuda-mps-server` 送到 GPU。
+
+### 工具用法
+
+先在目標 Linux GPU 主機確認 `libcuda` 符號；工具會以 `readlink -f` 解析 driver 路徑，只掛實際存在的函式：
+
+```bash
+bash scripts/12-ebpf-trace.sh --probe
+
+# 獨立收集 60 秒；scope 可設 sync 或 all（預設 all）
+EBPF_SCOPE=all bash scripts/12-ebpf-trace.sh 60 resnet18
+
+# 或在 Pod 執行期間啟停；需於 Pod 結束前 stop，才能保存 cgroup 對應
+out="results/ebpf/$(date +%Y%m%d-%H%M%S)-manual"
+EBPF_SCOPE=all bash scripts/12-ebpf-trace.sh --start manual "$out" --require-pods
+bash scripts/12-ebpf-trace.sh --stop "$out" results/bench.csv
+
+# opt-in 整合；不設 EBPF 時 09 的原有流程不變
+EBPF=1 EBPF_SCOPE=all bash scripts/09-run-workload.sh resnet18-infer 2
+EBPF=1 bash scripts/11-run-matrix.sh
+
+# overhead 對照（每種 workload 至少 3 次，完整執行需 GPU 主機）
+bash scripts/13-ebpf-overhead.sh
+```
+
+`12` 會把獨立追蹤輸出放在 `results/ebpf/<時間>-<label>/`；由 `09` 整合執行時，輸出放在對應的 `results/raw/<run>/ebpf/`。原始 `trace.raw`、產生的 `trace.bt`、符號清單、cgroup/Pod 對應表與 bpftrace stderr 會保留。後處理產出：
+
+| CSV | 欄位／用途 |
+|---|---|
+| `trace.csv` | 每秒、每個 Pod/cgroup/function 的呼叫數、延遲總和、直方圖 p50/p99 估值，以及配置／釋放計數 |
+| `summary.csv` | 整段期間每個 Pod/function 的呼叫總數、延遲統計、記憶體計數與 bytes |
+| `pod-summary.csv` | 每個 Pod 的同步平均/p50/p99、同步等待總量與比例、launch 次數/速率、配置與釋放統計 |
+| `histogram.csv` | 每秒、每 Pod/function 的延遲直方圖 bucket，供重算分位數與繪圖 |
+
+`--stop` 可帶 B 的 CSV；後處理依 `pod_index` 對齊 `started_at`／`finished_at`，並排除 `late_start=1`。逐秒切窗有最多約一秒的邊界解析度。直方圖是 bpftrace 的 log2 bucket，CSV 的 p50/p99 為 bucket 上界估值，不是逐次原始延遲樣本。
+
+`requested_bytes` 是 `cuMemAlloc_v2` 的 `arg1` 加總，包含失敗配置請求；`allocated_bytes` 只計成功返回的請求量。`sync_total_ns` 只加總每個 CPU thread 最外層同步 API 的延遲，避免巢狀同步 API 重複計時；`sync_nested_count` 顯示觀測到的巢狀呼叫數。等待比例是最外層同步時間除以 B 的量測秒數；多 CPU thread 同時等待時可大於 1（CPU thread-seconds / wall-seconds）。
+
+Tidy CSV 含 `probe_scope`；sync-only 未掛的 launch/記憶體欄位留空，不以 0 假裝「有掛但未命中」。`symbols.csv` 記錄每個函式的 `available` 與 `enabled`；搭配 `summary.csv` 的零呼叫列，可區分符號不存在、未掛載與掛載後未命中。
+
+限制：工具只觀測 CPU 端 CUDA Driver API，不代表 GPU kernel 執行時間、GPU 時間片切換或 MPS 實際排程。launch 延遲是 host API 延遲，不能解讀成 kernel 執行時間。需要 `bpftrace`、cgroup v2 與可免密碼執行 bpftrace 的 sudo；Pod 結束後 cgroup 會消失，因此必須在 Pod 存活期間保存 inode 對應。
 
 ## 6. 診斷
 
@@ -246,6 +280,7 @@ bash scripts/05-collect.sh
 | MPS daemon Pod 不存在 | 節點缺 `nvidia.com/mps.capable=true` 標籤，用 `03-mode.sh mps` 切換會自動加上 |
 | MPS 下 `CUDA out of memory` | 每個 client 上限約 4GB，降低 batch size |
 | `sudo: a password is required`（自動化執行） | 腳本用 `sudo true` 檢查權限，需能互動輸入密碼或設定 NOPASSWD |
+| eBPF CSV 沒有 Pod 名稱 | 檢查 `cgroups.csv` 是否在 Pod 存活時產生、containerd cgroup scope 是否存在；追蹤結束後確認 `pgrep -a bpftrace` 無殘留 |
 
 ## 7. 停止與移除
 
